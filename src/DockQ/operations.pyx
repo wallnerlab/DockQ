@@ -2,6 +2,7 @@
 import numpy as np
 cimport numpy as np
 import cython
+from libc.math cimport INFINITY
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
@@ -20,17 +21,13 @@ def residue_distances(float [:,:] atom_coordinates1, float [:,:] atom_coordinate
         cum_j_atoms = 0
         for j in range(n_res_j):
             j_atoms = atoms_per_res2[j]
-            min_d = 100000.0
+            min_d = INFINITY
             cum_j_atoms_end = cum_j_atoms + j_atoms
             for x in range(cum_i_atoms, cum_i_atoms_end):
                 for y in range(cum_j_atoms, cum_j_atoms_end):
                     this_d = (atom_coordinates1[x][0] - atom_coordinates2[y][0])**2 + (atom_coordinates1[x][1] - atom_coordinates2[y][1])**2 + (atom_coordinates1[x][2] - atom_coordinates2[y][2])**2
                     if this_d < min_d:
                         min_d = this_d
-                        if min_d > 1000.0:
-                            break
-                if min_d > 1000.0:
-                    break
             res_distances[i, j] = min_d
             cum_j_atoms = cum_j_atoms + j_atoms
         cum_i_atoms = cum_i_atoms + i_atoms
