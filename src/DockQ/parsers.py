@@ -1,4 +1,5 @@
 import warnings
+from collections import defaultdict
 import numpy as np
 import Bio
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
@@ -8,6 +9,51 @@ from Bio.PDB.PDBParser import as_handle
 from Bio.SeqUtils import seq1
 
 custom_map = {"MSE": "M", "CME": "C"}
+
+
+def _residue_letter(name):
+    if len(name) == 3:
+        return seq1(name, custom_map=custom_map)
+    return name[-1] if len(name) in (1, 2) else "X"
+
+
+def _select_residue_conformers(chain):
+    for residue in chain.get_list():
+        alternatives = (
+            residue.disordered_get_list() if residue.is_disordered() == 2 else [residue]
+        )
+        realizations = []
+        for alternative in alternatives:
+            occupancies = defaultdict(list)
+            for atom in alternative.get_unpacked_list():
+                occupancies[atom.altloc].append(atom.occupancy or 0.0)
+            if len(occupancies) > 1:
+                occupancies.pop(" ", None)
+            for label, values in occupancies.items():
+                realizations.append((-sum(values) / len(values), label, alternative.resname))
+        if not realizations:
+            chain.detach_child(residue.id)
+            continue
+        _, label, name = min(realizations)
+        if residue.is_disordered() == 2:
+            residue.disordered_select(name)
+        for atom in residue.get_list():
+            if atom.is_disordered() == 2:
+                if label in atom.child_dict:
+                    atom.disordered_select(label)
+                elif " " in atom.child_dict:
+                    atom.disordered_select(" ")
+                else:
+                    residue.detach_child(atom.id)
+                    continue
+            if atom.altloc not in (" ", label):
+                residue.detach_child(atom.id)
+
+
+def _finalize_chain(chain, hetero_name):
+    _select_residue_conformers(chain)
+    chain.is_het = hetero_name
+    chain.sequence = hetero_name or "".join(_residue_letter(residue.resname) for residue in chain)
 
 
 class MMCIFParser(Bio.PDB.MMCIFParser):
@@ -41,8 +87,7 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
         structure = self._structure_builder.get_structure()
         model = structure[model_number]
         for chain in model:
-            chain.sequence = sequences[chain.id]
-            chain.is_het = is_het[chain.id]
+            _finalize_chain(chain, is_het[chain.id])
         file.close()
         return model
 
@@ -294,8 +339,7 @@ class PDBParser(Bio.PDB.PDBParser):
             model = structure[model_number]
 
             for chain in model:
-                chain.sequence = sequences[chain.id]
-                chain.is_het = is_het[chain.id]
+                _finalize_chain(chain, is_het[chain.id])
         file.close()
         return model
 
