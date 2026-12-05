@@ -346,6 +346,8 @@ def calc_DockQ(
     sample_interface_atoms = np.asarray(
         sample_interface_atoms1 + sample_interface_atoms2
     )
+    if not ref_interface_atoms1 or not ref_interface_atoms2 or len(sample_interface_atoms) < 3:
+        return None
     ref_interface_atoms = np.asarray(ref_interface_atoms1 + ref_interface_atoms2)
 
     super_imposer = SVDSuperimposer()
@@ -381,6 +383,9 @@ def calc_DockQ(
     ligand_atoms_native, ligand_atoms_sample = subset_atoms(
         ligand_chains[0], ligand_chains[1], atom_types=BACKBONE_ATOMS, what="ligand"
     )
+    if len(receptor_atoms_native) < 3 or not ligand_atoms_native:
+        return None
+
     # Set to align on receptor
     super_imposer.set(
         np.asarray(receptor_atoms_native), np.asarray(receptor_atoms_sample)
@@ -563,6 +568,8 @@ def run_on_chains(
             use_numbering=no_align,
         )
         alignment = format_alignment(aln)
+        if "|" not in alignment["matches"]:
+            return None
         alignments.append(tuple(alignment.values()))
 
     if not small_molecule:
@@ -721,7 +728,7 @@ If working with mmCIF files, make sure you use the right chain identifier.
             if 0 < n_mismatches < 10:
                 mismatch_dict[(query_chain, ref_chain)] = n_mismatches
 
-            if n_mismatches <= allowed_mismatches:
+            if "|" in alignment["matches"] and n_mismatches <= allowed_mismatches:
                 # 100% sequence identity, 100% coverage of native sequence in model sequence
                 chain_clusters[ref_chain].append(query_chain)
         elif het_qc and het_rc and het_qc == het_rc:
