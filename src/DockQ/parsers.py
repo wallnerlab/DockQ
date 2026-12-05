@@ -173,6 +173,8 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
                 occupancy = float(occupancy_list[i])
             except ValueError:
                 raise PDBConstructionException("Invalid or missing occupancy") from None
+            if occupancy == 0.0:
+                continue
             hetatm_flag = " " if fieldname != "HETATM" else "H"
 
             resseq = (hetatm_flag, int_resseq, icode)
@@ -396,6 +398,8 @@ class PDBParser(Bio.PDB.PDBParser):
                         "Invalid or missing occupancy", global_line_counter
                     )
                     occupancy = None  # Rather than arbitrary zero or one
+                if occupancy == 0.0:
+                    continue
                 if occupancy is not None and occupancy < 0:
                     # TODO - Should this be an error in strict mode?
                     # self._handle_PDB_exception("Negative occupancy",
