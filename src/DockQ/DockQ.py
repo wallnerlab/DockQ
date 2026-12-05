@@ -166,6 +166,22 @@ def get_residue_distances(chain1, chain2, what, all_atom=True):
     return model_res_distances
 
 
+def _backbone_atoms(chain):
+    polymer_type = chain.xtra.get("polymer_type", "").lower()
+    if "ribonucleotide" in polymer_type:
+        return NUCLEIC_BACKBONE_ATOMS
+    if polymer_type.startswith("polypeptide"):
+        return PROTEIN_BACKBONE_ATOMS
+    if any(
+        residue.resname in {"A", "C", "G", "U", "I", "DA", "DC", "DG", "DT", "DU", "DI"}
+        or "C3'" in residue for residue in chain
+    ):
+        return NUCLEIC_BACKBONE_ATOMS
+    if any("CA" in residue for residue in chain):
+        return PROTEIN_BACKBONE_ATOMS
+    return BACKBONE_ATOMS
+
+
 def calc_sym_corrected_lrmsd(
     sample_chains,
     ref_chains,
@@ -206,7 +222,7 @@ def calc_sym_corrected_lrmsd(
     sample_interface_atoms, ref_interface_atoms = subset_atoms(
         aligned_sample_receptor,
         aligned_ref_receptor,
-        atom_types=BACKBONE_ATOMS,
+        atom_types=_backbone_atoms(ref_receptor),
         residue_subset=receptor_interface,
         what="receptor",
     )
@@ -333,13 +349,13 @@ def calc_DockQ(
     sample_interface_atoms1, ref_interface_atoms1 = subset_atoms(
         aligned_sample_1,
         aligned_ref_1,
-        atom_types=BACKBONE_ATOMS,
+        atom_types=_backbone_atoms(ref_chains[0]),
         residue_subset=interacting_pairs[0],
     )
     sample_interface_atoms2, ref_interface_atoms2 = subset_atoms(
         aligned_sample_2,
         aligned_ref_2,
-        atom_types=BACKBONE_ATOMS,
+        atom_types=_backbone_atoms(ref_chains[1]),
         residue_subset=interacting_pairs[1],
     )
 
@@ -372,14 +388,16 @@ def calc_DockQ(
         else ("ligand", "receptor")
     )
 
+    receptor_index = 0 if ref_group1_size > ref_group2_size else 1
     receptor_atoms_native, receptor_atoms_sample = subset_atoms(
         receptor_chains[0],
         receptor_chains[1],
-        atom_types=BACKBONE_ATOMS,
+        atom_types=_backbone_atoms(ref_chains[receptor_index]),
         what="receptor",
     )
     ligand_atoms_native, ligand_atoms_sample = subset_atoms(
-        ligand_chains[0], ligand_chains[1], atom_types=BACKBONE_ATOMS, what="ligand"
+        ligand_chains[0], ligand_chains[1],
+        atom_types=_backbone_atoms(ref_chains[1 - receptor_index]), what="ligand"
     )
     # Set to align on receptor
     super_imposer.set(
@@ -527,20 +545,17 @@ def subset_atoms(
     # remove duplicate residues
     residue_subset = set(residue_subset) if residue_subset else range(len(mod_residues))
 
+    phosphate_aliases = {"OP1": "O1P", "OP2": "O2P", "OP3": "O3P"}
     for i in residue_subset:
-        mod_res_atoms = list(mod_residues[i].get_atoms())
-        ref_res_atoms = list(ref_residues[i].get_atoms())
-        mod_res_atoms_ids = [atom.id for atom in mod_res_atoms]
-        ref_res_atoms_ids = [atom.id for atom in ref_res_atoms]
-
+        model_atoms = {atom.id: atom for atom in mod_residues[i].get_atoms()}
+        native_atoms = {atom.id: atom for atom in ref_residues[i].get_atoms()}
         for atom_type in atom_types:
-            try:
-                mod_i = mod_res_atoms_ids.index(atom_type)
-                ref_i = ref_res_atoms_ids.index(atom_type)
-                mod_atoms += [mod_res_atoms[mod_i].coord]
-                ref_atoms += [ref_res_atoms[ref_i].coord]
-            except:
-                continue
+            alias = phosphate_aliases.get(atom_type)
+            model_atom = model_atoms.get(atom_type, model_atoms.get(alias))
+            native_atom = native_atoms.get(atom_type, native_atoms.get(alias))
+            if model_atom is not None and native_atom is not None:
+                mod_atoms.append(model_atom.coord)
+                ref_atoms.append(native_atom.coord)
 
     return mod_atoms, ref_atoms
 

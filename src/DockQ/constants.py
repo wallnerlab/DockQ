@@ -131,14 +131,18 @@ COVALENT_RADIUS: Dict = {
     "UUO": 2.0,
 }
 
-BACKBONE_ATOMS = (
+PROTEIN_BACKBONE_ATOMS = (
     "CA",
     "C",
     "N",
     "O",
+)
+
+NUCLEIC_BACKBONE_ATOMS = (
     "P",
     "OP1",
     "OP2",
+    "OP3",
     "O2'",
     "O3'",
     "O4'",
@@ -149,3 +153,5 @@ BACKBONE_ATOMS = (
     "C4'",
     "C5'",
 )
+
+BACKBONE_ATOMS = PROTEIN_BACKBONE_ATOMS + NUCLEIC_BACKBONE_ATOMS

@@ -57,6 +57,9 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
         is_het = {}
         atom_serial_list = mmcif_dict["_atom_site.id"]
         atom_id_list = mmcif_dict["_atom_site.label_atom_id"]
+        entities = mmcif_dict.get("_atom_site.label_entity_id", [None] * len(atom_id_list))
+        polymer_types = dict(zip(mmcif_dict.get("_entity_poly.entity_id", ()),
+                                 mmcif_dict.get("_entity_poly.type", ())))
         residue_id_list = mmcif_dict["_atom_site.label_comp_id"]
         try:
             element_list = mmcif_dict["_atom_site.type_symbol"]
@@ -199,6 +202,8 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
                 if current_chain_id not in is_het:
                     is_het[current_chain_id] = None
                 structure_builder.init_chain(current_chain_id)
+                if entities[i] in polymer_types:
+                    structure_builder.chain.xtra["polymer_type"] = polymer_types[entities[i]]
                 current_residue_id = None
                 current_resname = None
 
