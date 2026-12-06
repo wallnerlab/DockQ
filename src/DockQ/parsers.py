@@ -219,7 +219,7 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
                     is_het[current_chain_id] = resname
                 structure_builder.init_residue(resname, hetatm_flag, int_resseq, icode)
 
-            coord = np.array((x, y, z), "f")
+            coord = np.array((x, y, z), dtype=np.float64)
 
             structure_builder.init_atom(
                 name,
@@ -387,7 +387,7 @@ class PDBParser(Bio.PDB.PDBParser):
                         "Invalid or missing coordinate(s) at line %i."
                         % global_line_counter
                     ) from None
-                coord = np.array((x, y, z), "f")
+                coord = np.array((x, y, z), dtype=np.float64)
 
                 try:
                     occupancy = float(line[54:60])
