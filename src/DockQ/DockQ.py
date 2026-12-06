@@ -14,6 +14,7 @@ from functools import lru_cache, partial
 import numpy as np
 from Bio import Align
 from Bio.SVDSuperimposer import SVDSuperimposer
+from Bio.SeqUtils import seq1
 from parallelbar import progress_map
 
 # fallback in case the cython version doesn't work, though it will be slower
@@ -434,6 +435,49 @@ def dockq_formula(fnat, irms, lrms):
     ) / 3
 
 
+def _declared_register_alignment(model, native):
+    model_register = model.xtra.get("polymer_register")
+    native_register = native.xtra.get("polymer_register")
+    if not model_register or not native_register:
+        return None
+    model_type, model_letters, model_components = model_register
+    native_type, native_letters, native_components = native_register
+    if not model_type or model_type != native_type or model_components.keys() != native_components.keys():
+        return None
+
+    def canonical_at(sequence, position, components):
+        if not 0 < position <= len(sequence) or not sequence.isalpha():
+            return False
+        letter = sequence[position - 1]
+        if letter == "X":
+            return False
+        if model_type.lower().startswith("polypeptide"):
+            return len(letter) == 1 and any(seq1(name) == letter for name in components)
+        return any(name in {"A", "C", "G", "U", "DA", "DC", "DG", "DT"}
+                   and name[-1] == letter for name in components)
+
+    for position, model_names in model_components.items():
+        native_names = native_components[position]
+        if (model_names.isdisjoint(native_names)
+                and not canonical_at(model_letters, position, native_names)
+                and not canonical_at(native_letters, position, model_names)):
+            return None
+
+    axes = [
+        [residue.xtra.get("polymer_position") for residue in chain]
+        for chain in (model, native)
+    ]
+    for axis in axes:
+        if not axis or None in axis or axis != sorted(set(axis)):
+            return None
+    model_sites, native_sites = map(set, axes)
+    coordinates = np.zeros((2, len(model_sites | native_sites) + 1), dtype=int)
+    for i, position in enumerate(sorted(model_sites | native_sites), 1):
+        coordinates[:, i] = coordinates[:, i - 1] + (position in model_sites, position in native_sites)
+    sequences = ["".join(chr(position + 45) for position in axis) for axis in axes]
+    return Align.Alignment(sequences, coordinates)
+
+
 @lru_cache
 def align_chains(model_chain, native_chain, use_numbering=False):
     """
@@ -462,6 +506,9 @@ def align_chains(model_chain, native_chain, use_numbering=False):
         native_sequence = "".join([chr(resn + min_resn) for resn in native_numbering])
 
     else:
+        declared_alignment = _declared_register_alignment(model_chain, native_chain)
+        if declared_alignment is not None:
+            return declared_alignment
         model_sequence = model_chain.sequence
         native_sequence = native_chain.sequence
 

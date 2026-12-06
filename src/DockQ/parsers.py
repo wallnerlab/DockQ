@@ -1,4 +1,5 @@
 import warnings
+from collections import defaultdict
 import numpy as np
 import Bio
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
@@ -57,6 +58,20 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
         is_het = {}
         atom_serial_list = mmcif_dict["_atom_site.id"]
         atom_id_list = mmcif_dict["_atom_site.label_atom_id"]
+        register = defaultdict(lambda: defaultdict(set))
+        for entity, position, component in zip(
+            mmcif_dict.get("_entity_poly_seq.entity_id", ()),
+            mmcif_dict.get("_entity_poly_seq.num", ()),
+            mmcif_dict.get("_entity_poly_seq.mon_id", ()),
+        ):
+            if position.isdigit():
+                register[entity][int(position)].add(component)
+        types = dict(zip(mmcif_dict.get("_entity_poly.entity_id", ()),
+                         mmcif_dict.get("_entity_poly.type", ())))
+        canonical = dict(zip(mmcif_dict.get("_entity_poly.entity_id", ()),
+                             mmcif_dict.get("_entity_poly.pdbx_seq_one_letter_code_can", ())))
+        atom_entities = mmcif_dict.get("_atom_site.label_entity_id", [None] * len(atom_id_list))
+        atom_positions = mmcif_dict["_atom_site.label_seq_id"]
         residue_id_list = mmcif_dict["_atom_site.label_comp_id"]
         try:
             element_list = mmcif_dict["_atom_site.type_symbol"]
@@ -218,6 +233,11 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
                     sequences[current_chain_id] = resname
                     is_het[current_chain_id] = resname
                 structure_builder.init_residue(resname, hetatm_flag, int_resseq, icode)
+                entity, label = atom_entities[i], atom_positions[i]
+                if hetatm_flag == " " and entity in register and label.isdigit():
+                    sequence = "".join(canonical.get(entity, "").split()).upper()
+                    structure_builder.chain.xtra["polymer_register"] = (types.get(entity), sequence, register[entity])
+                    structure_builder.residue.xtra["polymer_position"] = int(label)
 
             coord = np.array((x, y, z), "f")
 
