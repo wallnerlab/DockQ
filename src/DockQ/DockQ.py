@@ -161,7 +161,10 @@ def get_residue_distances(chain1, chain2, what, all_atom=True):
         n_atoms_per_res_chain2 = np.ones(model_B_atoms.shape[0]).astype(int)
 
     model_res_distances = residue_distances(
-        model_A_atoms, model_B_atoms, n_atoms_per_res_chain1, n_atoms_per_res_chain2
+        np.asarray(model_A_atoms, dtype=np.float64),
+        np.asarray(model_B_atoms, dtype=np.float64),
+        n_atoms_per_res_chain1,
+        n_atoms_per_res_chain2,
     )
     return model_res_distances
 
