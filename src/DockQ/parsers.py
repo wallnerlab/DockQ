@@ -57,6 +57,10 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
         is_het = {}
         atom_serial_list = mmcif_dict["_atom_site.id"]
         atom_id_list = mmcif_dict["_atom_site.label_atom_id"]
+        entity_ids = mmcif_dict.get("_atom_site.label_entity_id", [None] * len(atom_id_list))
+        polymer_entities = set(mmcif_dict.get("_entity_poly.entity_id", ()))
+        polymer_entities.update(mmcif_dict.get("_entity_poly_seq.entity_id", ()))
+        label_positions = mmcif_dict["_atom_site.label_seq_id"]
         residue_id_list = mmcif_dict["_atom_site.label_comp_id"]
         try:
             element_list = mmcif_dict["_atom_site.type_symbol"]
@@ -119,7 +123,8 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
             if chains and chainid not in chains:
                 continue
             fieldname = fieldname_list[i]
-            if fieldname == "HETATM" and not parse_hetatms:
+            polymer = entity_ids[i] in polymer_entities and label_positions[i].isdigit()
+            if fieldname == "HETATM" and not polymer and not parse_hetatms:
                 continue
             element = element_list[i].upper() if element_list else None
             if element == "H":
@@ -173,7 +178,7 @@ class MMCIFParser(Bio.PDB.MMCIFParser):
                 occupancy = float(occupancy_list[i])
             except ValueError:
                 raise PDBConstructionException("Invalid or missing occupancy") from None
-            hetatm_flag = " " if fieldname != "HETATM" else "H"
+            hetatm_flag = " " if polymer or fieldname != "HETATM" else "H"
 
             resseq = (hetatm_flag, int_resseq, icode)
 
