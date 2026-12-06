@@ -293,6 +293,24 @@ def calc_DockQ(
         # nothing to do here
         return None
 
+    interface_chains = ref_chains
+    interface_distances = ref_res_distances
+    if capri_peptide:
+        interface_chains = tuple(
+            tuple(residue for residue in chain if "CB" in residue or "CA" in residue)
+            for chain in ref_chains
+        )
+        if not all(interface_chains):
+            return None
+        interface_distances = get_residue_distances(
+            *interface_chains, "ref", all_atom=False
+        )
+    native_pairs = get_interacting_pairs(interface_distances, interface_threshold ** 2)
+    native_interface = tuple(
+        {residues[i].id for i in set(indices)}
+        for residues, indices in zip(map(list, interface_chains), native_pairs)
+    )
+
     aligned_sample_1, aligned_ref_1 = get_aligned_residues(
         sample_chains[0], ref_chains[0], alignments[0]
     )
@@ -319,16 +337,13 @@ def calc_DockQ(
     fnat = nat_total and nat_correct / nat_total or 0
     fnonnat = model_total and nonnat_count / model_total or 0
 
-    if capri_peptide:
-        ref_res_distances = get_residue_distances(
-            aligned_ref_1, aligned_ref_2, "ref", all_atom=False
-        )
-    # Get interfacial atoms from reference, and corresponding atoms from sample
-    interacting_pairs = get_interacting_pairs(
-        # working with squared thresholds to avoid using sqrt
-        ref_res_distances,
-        threshold=interface_threshold ** 2,
+    # Project the native-defined interface onto the aligned residue pairs.
+    interacting_pairs = tuple(
+        tuple(i for i, residue in enumerate(chain) if residue.id in interface)
+        for chain, interface in zip((aligned_ref_1, aligned_ref_2), native_interface)
     )
+    if not all(interacting_pairs):
+        return None
 
     sample_interface_atoms1, ref_interface_atoms1 = subset_atoms(
         aligned_sample_1,
