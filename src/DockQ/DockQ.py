@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import os
 import sys
 import json
 import gzip
@@ -7,6 +8,8 @@ import math
 import logging
 import itertools
 import traceback
+import multiprocessing
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from argparse import ArgumentParser
 from functools import lru_cache, partial
@@ -18,14 +21,14 @@ from parallelbar import progress_map
 
 # fallback in case the cython version doesn't work, though it will be slower
 try:
-    from .operations import residue_distances, get_fnat_stats
+    from .operations import residue_distances, get_fnat_stats, solve_exhaustive_flat
     from .parsers import PDBParser, MMCIFParser
     from .constants import *
 except ImportError:
     logging.warning(
         """Invoking DockQ as script rather than binary. This will slow down computations."""
     )
-    from operations_nocy import residue_distances, get_fnat_stats
+    from operations_nocy import residue_distances, get_fnat_stats, solve_exhaustive_flat
     from parsers import PDBParser, MMCIFParser
     from constants import *
 
@@ -107,7 +110,7 @@ def parse_args():
     return parser.parse_args()
 
 
-@lru_cache
+@lru_cache(maxsize=65536)
 def get_aligned_residues(chainA, chainB, alignment):
     aligned_resA = []
     aligned_resB = []
@@ -130,7 +133,38 @@ def get_aligned_residues(chainA, chainB, alignment):
     return tuple(aligned_resA), tuple(aligned_resB)
 
 
-@lru_cache
+@lru_cache(maxsize=65536)
+def get_aligned_indices(chainA, chainB, alignment):
+    resA = list(chainA.get_residues())
+    resB = list(chainB.get_residues())
+    if alignment[0] == alignment[2]:
+        return tuple(resA), tuple(resB), None, None
+
+    aligned_resA = []
+    aligned_resB = []
+    idxA = []
+    idxB = []
+    ia = -1
+    ib = -1
+    for A, match, B in zip(*alignment):
+        if A != "-":
+            ia += 1
+        if B != "-":
+            ib += 1
+        if match == "|":
+            aligned_resA.append(resA[ia])
+            aligned_resB.append(resB[ib])
+            idxA.append(ia)
+            idxB.append(ib)
+    return (
+        tuple(aligned_resA),
+        tuple(aligned_resB),
+        np.asarray(idxA, dtype=np.intp),
+        np.asarray(idxB, dtype=np.intp),
+    )
+
+
+@lru_cache(maxsize=65536)
 def get_residue_distances(chain1, chain2, what, all_atom=True):
     if all_atom:
         # how many atoms per aligned amino acid
@@ -275,6 +309,8 @@ def calc_DockQ(
     alignments,
     capri_peptide=False,
     low_memory=False,
+    precomputed_ref_dist=None,
+    precomputed_sample_dist=None,
 ):
 
     fnat_threshold = FNAT_THRESHOLD if not capri_peptide else FNAT_THRESHOLD_PEPTIDE
@@ -283,7 +319,10 @@ def calc_DockQ(
     )
 
     # total number of native contacts is calculated on untouched native structure
-    ref_res_distances = get_residue_distances(ref_chains[0], ref_chains[1], "ref")
+    if precomputed_ref_dist is not None:
+        ref_res_distances = precomputed_ref_dist
+    else:
+        ref_res_distances = get_residue_distances(ref_chains[0], ref_chains[1], "ref")
     nat_total = np.nonzero(np.asarray(ref_res_distances) < fnat_threshold ** 2)[
         0
     ].shape[0]
@@ -293,19 +332,35 @@ def calc_DockQ(
         # nothing to do here
         return None
 
-    aligned_sample_1, aligned_ref_1 = get_aligned_residues(
+    aligned_sample_1, aligned_ref_1, s_idx_1, r_idx_1 = get_aligned_indices(
         sample_chains[0], ref_chains[0], alignments[0]
     )
-    aligned_sample_2, aligned_ref_2 = get_aligned_residues(
+    aligned_sample_2, aligned_ref_2, s_idx_2, r_idx_2 = get_aligned_indices(
         sample_chains[1], ref_chains[1], alignments[1]
     )
 
-    sample_res_distances = get_residue_distances(
-        aligned_sample_1, aligned_sample_2, "sample"
-    )
+    if precomputed_sample_dist is not None:
+        s_full, transposed = precomputed_sample_dist
+        s_mat = np.asarray(s_full).T if transposed else np.asarray(s_full)
+        if s_idx_1 is None and s_idx_2 is None:
+            sample_res_distances = np.ascontiguousarray(s_mat, dtype=np.float32)
+        else:
+            i1 = s_idx_1 if s_idx_1 is not None else np.arange(s_mat.shape[0], dtype=np.intp)
+            i2 = s_idx_2 if s_idx_2 is not None else np.arange(s_mat.shape[1], dtype=np.intp)
+            sample_res_distances = np.ascontiguousarray(s_mat[np.ix_(i1, i2)], dtype=np.float32)
+    else:
+        sample_res_distances = get_residue_distances(
+            aligned_sample_1, aligned_sample_2, "sample"
+        )
 
     if ref_res_distances.shape != sample_res_distances.shape:
-        ref_res_distances = get_residue_distances(aligned_ref_1, aligned_ref_2, "ref")
+        r_mat = np.asarray(ref_res_distances)
+        if r_idx_1 is not None or r_idx_2 is not None:
+            ri1 = r_idx_1 if r_idx_1 is not None else np.arange(r_mat.shape[0], dtype=np.intp)
+            ri2 = r_idx_2 if r_idx_2 is not None else np.arange(r_mat.shape[1], dtype=np.intp)
+            ref_res_distances = np.ascontiguousarray(r_mat[np.ix_(ri1, ri2)], dtype=np.float32)
+        else:
+            ref_res_distances = get_residue_distances(aligned_ref_1, aligned_ref_2, "ref")
 
     assert (
         sample_res_distances.shape == ref_res_distances.shape
@@ -434,7 +489,7 @@ def dockq_formula(fnat, irms, lrms):
     ) / 3
 
 
-@lru_cache
+@lru_cache(maxsize=65536)
 def align_chains(model_chain, native_chain, use_numbering=False):
     """
     Function to align two PDB structures. This can be done by sequence (default) or by
@@ -494,7 +549,17 @@ def format_alignment(aln):
     return alignment
 
 
-@lru_cache
+@lru_cache(maxsize=65536)
+def get_formatted_alignment(model_chain, native_chain, use_numbering=False):
+    if not use_numbering and model_chain.sequence == native_chain.sequence:
+        seq = model_chain.sequence
+        return (seq, "|" * len(seq), seq)
+    aln = align_chains(model_chain, native_chain, use_numbering=use_numbering)
+    alignment = format_alignment(aln)
+    return tuple(alignment.values())
+
+
+@lru_cache(maxsize=65536)
 def list_atoms_per_residue(chain, what):
     n_atoms_per_residue = []
 
@@ -510,7 +575,7 @@ def get_interacting_pairs(distances, threshold):
     return tuple(interacting_pairs[0]), tuple(interacting_pairs[1])
 
 
-@lru_cache
+@lru_cache(maxsize=65536)
 def subset_atoms(
     mod_chain,
     ref_chain,
@@ -545,7 +610,7 @@ def subset_atoms(
     return mod_atoms, ref_atoms
 
 
-@lru_cache
+@lru_cache(maxsize=65536)
 def run_on_chains(
     model_chains,
     native_chains,
@@ -555,15 +620,10 @@ def run_on_chains(
     low_memory=False,
 ):
     # realign each model chain against the corresponding native chain
-    alignments = []
-    for model_chain, native_chain in zip(model_chains, native_chains):
-        aln = align_chains(
-            model_chain,
-            native_chain,
-            use_numbering=no_align,
-        )
-        alignment = format_alignment(aln)
-        alignments.append(tuple(alignment.values()))
+    alignments = tuple(
+        get_formatted_alignment(mc, nc, use_numbering=no_align)
+        for mc, nc in zip(model_chains, native_chains)
+    )
 
     if not small_molecule:
         info = calc_DockQ(
@@ -710,13 +770,8 @@ If working with mmCIF files, make sure you use the right chain identifier.
         het_rc = rc.is_het
 
         if het_qc is None and het_rc is None:
-            aln = align_chains(
-                qc,
-                rc,
-                use_numbering=False,
-            )
-            alignment = format_alignment(aln)
-            n_mismatches = alignment["matches"].count(".")
+            aln_tuple = get_formatted_alignment(qc, rc, use_numbering=False)
+            n_mismatches = aln_tuple[1].count(".")
 
             if 0 < n_mismatches < 10:
                 mismatch_dict[(query_chain, ref_chain)] = n_mismatches
@@ -860,6 +915,305 @@ def get_chain_map_from_dockq(result):
     return chain_map
 
 
+_FORK_CTX = None
+
+
+def _score_query_chunk(chunk):
+    ctx = _FORK_CTX
+    model_refs = ctx["model_refs"]
+    native_refs = ctx["native_refs"]
+    native_ifaces = ctx["native_ifaces"]
+    aln_cache = ctx["aln_cache"]
+    mdist_cache = ctx["mdist_cache"]
+    capri_peptide = ctx["capri_peptide"]
+    out = []
+    for e, m1, m2 in chunk:
+        a, b, ref_dist = native_ifaces[e]
+        lo, hi, transposed = (m1, m2, False) if m1 < m2 else (m2, m1, True)
+        info = calc_DockQ(
+            (model_refs[m1], model_refs[m2]),
+            (native_refs[a], native_refs[b]),
+            alignments=(aln_cache[(m1, a)], aln_cache[(m2, b)]),
+            capri_peptide=capri_peptide,
+            low_memory=True,
+            precomputed_ref_dist=ref_dist,
+            precomputed_sample_dist=(mdist_cache[(lo, hi)], transposed),
+        )
+        out.append((e, m1, m2, info["DockQ"] if info else 0.0))
+    return out
+
+
+def search_direct_exhaustive(
+    model_structure,
+    native_structure,
+    chain_clusters,
+    initial_mapping,
+    model_chains_to_combo,
+    native_chains_to_combo,
+    num_chain_combinations,
+    no_align=False,
+    capri_peptide=False,
+    n_cpu=8,
+):
+    """Optimized exact exhaustive search (#1/#2/#3):
+    - Pre-filters native interfaces once (skipping non-interfaces).
+    - Pre-computes per-chain alignments and undirected distance matrices once (sliced per query).
+    - Evaluates each unique (native_iface, model_pair) DockQ score once (parallel via fork).
+    - Searches flat contiguous float64 score table via zero-alloc Cython nogil DFS.
+    """
+    global _FORK_CTX
+
+    # 1. Index native and model chains preserving exact chain_map key order.
+    fixed_natives = list(initial_mapping.keys())
+    n_fixed = len(fixed_natives)
+    n_free = len(native_chains_to_combo)
+    all_natives = fixed_natives + list(native_chains_to_combo)
+    k_len = len(all_natives)
+    native_refs = [native_structure[cid] for cid in all_natives]
+
+    all_models = []
+    model_idx_map = {}
+    for cid in itertools.chain(initial_mapping.values(), model_chains_to_combo):
+        if cid not in model_idx_map:
+            model_idx_map[cid] = len(all_models)
+            all_models.append(cid)
+    m_len = len(all_models)
+    model_refs = [model_structure[cid] for cid in all_models]
+
+    fixed_models = [model_idx_map[initial_mapping[nc]] for nc in fixed_natives]
+    pools = [
+        [model_idx_map[mc] for mc in chain_clusters[nc]]
+        for nc in native_chains_to_combo
+    ]
+    allowed_for_native = [[fm] for fm in fixed_models] + pools
+
+    cpus = max(1, min(n_cpu, os.cpu_count() or 1))
+
+    # 2. Pre-filter native interfaces once in parallel (Cython residue_distances releases GIL).
+    fnat_thr_sq = (FNAT_THRESHOLD_PEPTIDE if capri_peptide else FNAT_THRESHOLD) ** 2
+    nat_pairs = [(a, b) for a in range(k_len) for b in range(a + 1, k_len)]
+
+    def _nat_dist(pair):
+        a, b = pair
+        d = np.asarray(get_residue_distances(native_refs[a], native_refs[b], "ref"))
+        return a, b, d
+
+    if cpus > 1 and len(nat_pairs) >= 4:
+        with ThreadPoolExecutor(max_workers=min(cpus, len(nat_pairs))) as ex:
+            nat_dists = list(ex.map(_nat_dist, nat_pairs))
+    else:
+        nat_dists = [_nat_dist(p) for p in nat_pairs]
+
+    native_ifaces = [
+        (a, b, d) for (a, b, d) in nat_dists if np.any(d < fnat_thr_sq)
+    ]
+    n_ifaces = len(native_ifaces)
+
+    # 3. Pre-compute unique alignments and undirected model distance matrices once.
+    aln_cache = {}
+    for n_idx, allowed in enumerate(allowed_for_native):
+        nc = native_refs[n_idx]
+        for m_idx in allowed:
+            if (m_idx, n_idx) not in aln_cache:
+                aln_cache[(m_idx, n_idx)] = get_formatted_alignment(
+                    model_refs[m_idx], nc, use_numbering=no_align
+                )
+
+    queries = []
+    mdist_pairs_set = set()
+    for e, (a, b, _) in enumerate(native_ifaces):
+        for m1 in allowed_for_native[a]:
+            for m2 in allowed_for_native[b]:
+                if m1 == m2:
+                    continue
+                queries.append((e, m1, m2))
+                lo, hi = (m1, m2) if m1 < m2 else (m2, m1)
+                mdist_pairs_set.add((lo, hi))
+    mdist_pairs = sorted(mdist_pairs_set)
+
+    def _mod_dist(pair):
+        lo, hi = pair
+        d = np.asarray(
+            get_residue_distances(model_refs[lo], model_refs[hi], "sample_full")
+        )
+        return lo, hi, d
+
+    if cpus > 1 and len(mdist_pairs) >= 4:
+        with ThreadPoolExecutor(max_workers=min(cpus, len(mdist_pairs))) as ex:
+            mdist_list = list(ex.map(_mod_dist, mdist_pairs))
+    else:
+        mdist_list = [_mod_dist(p) for p in mdist_pairs]
+    mdist_cache = {(lo, hi): d for lo, hi, d in mdist_list}
+
+    # 4. Score each unique (iface, m1, m2) query once (parallel via fork on Linux).
+    stride = m_len * m_len
+    scores = np.zeros(n_ifaces * stride, dtype=np.float64)
+
+    _FORK_CTX = {
+        "model_refs": model_refs,
+        "native_refs": native_refs,
+        "native_ifaces": native_ifaces,
+        "aln_cache": aln_cache,
+        "mdist_cache": mdist_cache,
+        "capri_peptide": capri_peptide,
+    }
+    try:
+        use_fork = (
+            cpus > 1
+            and len(queries) >= 64
+            and "fork" in multiprocessing.get_all_start_methods()
+        )
+        if use_fork:
+            n_workers = min(cpus, max(1, len(queries) // 16))
+            chunk_sz = max(1, (len(queries) + n_workers * 4 - 1) // (n_workers * 4))
+            chunks = [
+                queries[i : i + chunk_sz] for i in range(0, len(queries), chunk_sz)
+            ]
+            ctx = multiprocessing.get_context("fork")
+            with ctx.Pool(processes=n_workers) as pool:
+                for res_chunk in pool.map(_score_query_chunk, chunks):
+                    for e, m1, m2, sc in res_chunk:
+                        scores[e * stride + m1 * m_len + m2] = sc
+        else:
+            for e, m1, m2, sc in _score_query_chunk(queries):
+                scores[e * stride + m1 * m_len + m2] = sc
+    finally:
+        _FORK_CTX = None
+
+    # 5. Zero-allocation exhaustive DFS in exact lexicographic order (Cython nogil).
+    fixed_total = 0.0
+    depth_edges = [[] for _ in range(n_free)]
+    for e, (a, b, _) in enumerate(native_ifaces):
+        base = e * stride
+        if b < n_fixed:
+            if fixed_models[a] != fixed_models[b]:
+                fixed_total += scores[base + fixed_models[a] * m_len + fixed_models[b]]
+        else:
+            depth_edges[b - n_fixed].append((a, base))
+
+    pool_off = np.zeros(n_free + 1, dtype=np.int32)
+    pool_flat = []
+    for d, p in enumerate(pools):
+        pool_flat.extend(p)
+        pool_off[d + 1] = len(pool_flat)
+    pool_data = np.asarray(pool_flat, dtype=np.int32)
+
+    edge_off = np.zeros(n_free + 1, dtype=np.int32)
+    edge_other_list = []
+    edge_base_list = []
+    for d, elist in enumerate(depth_edges):
+        for a, base in elist:
+            edge_other_list.append(a)
+            edge_base_list.append(base)
+        edge_off[d + 1] = len(edge_other_list)
+    edge_other = np.asarray(edge_other_list, dtype=np.int32)
+    edge_base = np.asarray(edge_base_list, dtype=np.int32)
+
+    if n_free == 0:
+        best_total = fixed_total
+        best_free = np.zeros(0, dtype=np.int32)
+        total_visited = 1
+    elif n_free == 1 or cpus == 1 or num_chain_combinations < 10000:
+        init_assign = np.zeros(k_len, dtype=np.int32)
+        for i, fm in enumerate(fixed_models):
+            init_assign[i] = fm
+        init_used = np.zeros(m_len, dtype=np.uint8)
+        best_total, best_free, total_visited = solve_exhaustive_flat(
+            0,
+            n_free,
+            n_fixed,
+            k_len,
+            m_len,
+            fixed_total,
+            init_assign,
+            init_used,
+            pool_off,
+            pool_data,
+            edge_off,
+            edge_other,
+            edge_base,
+            scores,
+        )
+    else:
+        prefixes = [
+            (m0, m1) for m0 in pools[0] for m1 in pools[1] if m0 != m1
+        ]
+
+        def _run_prefix(pair):
+            m0, m1 = pair
+            init_assign = np.zeros(k_len, dtype=np.int32)
+            for i, fm in enumerate(fixed_models):
+                init_assign[i] = fm
+            init_used = np.zeros(m_len, dtype=np.uint8)
+            running = fixed_total
+            for a, base in depth_edges[0]:
+                running += scores[base + init_assign[a] * m_len + m0]
+            init_assign[n_fixed] = m0
+            init_used[m0] = 1
+            for a, base in depth_edges[1]:
+                running += scores[base + init_assign[a] * m_len + m1]
+            init_assign[n_fixed + 1] = m1
+            init_used[m1] = 1
+            return solve_exhaustive_flat(
+                2,
+                n_free,
+                n_fixed,
+                k_len,
+                m_len,
+                running,
+                init_assign,
+                init_used,
+                pool_off,
+                pool_data,
+                edge_off,
+                edge_other,
+                edge_base,
+                scores,
+            )
+
+        with ThreadPoolExecutor(max_workers=min(cpus, len(prefixes))) as ex:
+            partials = list(ex.map(_run_prefix, prefixes))
+
+        best_total = -1.0
+        best_free = np.zeros(n_free, dtype=np.int32)
+        total_visited = 0
+        for p_bt, p_bf, p_vis in partials:
+            total_visited += p_vis
+            if p_vis > 0 and p_bt > best_total:
+                best_total = p_bt
+                best_free = p_bf
+
+    best_mapping = dict(initial_mapping)
+    for d, nc in enumerate(native_chains_to_combo):
+        best_mapping[nc] = all_models[int(best_free[d])]
+
+    # 6. Build full InterfaceResult dict once for the winning mapping.
+    best_result = {}
+    full_assign = list(fixed_models) + [int(x) for x in best_free]
+    for a, b, ref_dist in native_ifaces:
+        m1 = full_assign[a]
+        m2 = full_assign[b]
+        if m1 == m2:
+            continue
+        lo, hi, transposed = (m1, m2, False) if m1 < m2 else (m2, m1, True)
+        info = calc_DockQ(
+            (model_refs[m1], model_refs[m2]),
+            (native_refs[a], native_refs[b]),
+            alignments=(aln_cache[(m1, a)], aln_cache[(m2, b)]),
+            capri_peptide=capri_peptide,
+            low_memory=False,
+            precomputed_ref_dist=ref_dist,
+            precomputed_sample_dist=(mdist_cache[(lo, hi)], transposed),
+        )
+        if info:
+            info["chain1"], info["chain2"] = all_models[m1], all_models[m2]
+            info["chain_map"] = best_mapping
+            best_result[f"{all_natives[a]}{all_natives[b]}"] = info
+    final_total = sum(r["DockQ"] for r in best_result.values())
+
+    return best_result, final_total, best_mapping
+
+
 # @profile
 def main():
     args = parse_args()
@@ -902,63 +1256,81 @@ def main():
         native_chains_to_combo,
         args.allowed_mismatches,
     )
-    chain_maps = get_all_chain_maps(
-        chain_clusters,
-        initial_mapping,
-        reverse_map,
-        model_chains_to_combo,
-        native_chains_to_combo,
-    )
-
     num_chain_combinations = count_chain_combinations(chain_clusters)
-    # copy iterator to use later
-    chain_maps, chain_maps_ = itertools.tee(chain_maps)
 
-    low_memory = num_chain_combinations > 100
-    run_chain_map = partial(
-        run_on_all_native_interfaces,
-        model_structure,
-        native_structure,
-        no_align=args.no_align,
-        capri_peptide=args.capri_peptide,
-        low_memory=low_memory,
-    )
+    if (
+        num_chain_combinations > 1
+        and not reverse_map
+        and not args.small_molecule
+    ):
+        best_result, best_dockq, best_mapping = search_direct_exhaustive(
+            model_structure,
+            native_structure,
+            chain_clusters,
+            initial_mapping,
+            model_chains_to_combo,
+            native_chains_to_combo,
+            num_chain_combinations,
+            no_align=args.no_align,
+            capri_peptide=args.capri_peptide,
+            n_cpu=args.n_cpu,
+        )
+    else:
+        chain_maps = get_all_chain_maps(
+            chain_clusters,
+            initial_mapping,
+            reverse_map,
+            model_chains_to_combo,
+            native_chains_to_combo,
+        )
+        # copy iterator to use later
+        chain_maps, chain_maps_ = itertools.tee(chain_maps)
 
-    if num_chain_combinations > 1:
-        cpus = min(num_chain_combinations, args.n_cpu)
-        chunk_size = min(args.max_chunk, max(1, num_chain_combinations // cpus))
-
-        # for large num_chain_combinations it should be possible to divide the chain_maps in chunks
-        result_this_mappings = progress_map(
-            run_chain_map,
-            chain_maps,
-            total=num_chain_combinations,
-            n_cpu=cpus,
-            chunk_size=chunk_size,
+        low_memory = num_chain_combinations > 100
+        run_chain_map = partial(
+            run_on_all_native_interfaces,
+            model_structure,
+            native_structure,
+            no_align=args.no_align,
+            capri_peptide=args.capri_peptide,
+            low_memory=low_memory,
         )
 
-        for chain_map, (result_this_mapping, total_dockq) in zip(
-            chain_maps_, result_this_mappings
-        ):
+        if num_chain_combinations > 1:
+            cpus = min(num_chain_combinations, args.n_cpu)
+            chunk_size = min(args.max_chunk, max(1, num_chain_combinations // cpus))
 
-            if total_dockq > best_dockq:
-                best_dockq = total_dockq
-                best_result = result_this_mapping
-                best_mapping = chain_map
-
-        if low_memory:  # retrieve the full output by rerunning the best chain mapping
-            best_result, total_dockq = run_on_all_native_interfaces(
-                model_structure,
-                native_structure,
-                chain_map=best_mapping,
-                no_align=args.no_align,
-                capri_peptide=args.capri_peptide,
-                low_memory=False,
+            # for large num_chain_combinations it should be possible to divide the chain_maps in chunks
+            result_this_mappings = progress_map(
+                run_chain_map,
+                chain_maps,
+                total=num_chain_combinations,
+                n_cpu=cpus,
+                chunk_size=chunk_size,
             )
 
-    else:  # skip multi-threading for single jobs (skip the bar basically)
-        best_mapping = next(chain_maps)
-        best_result, best_dockq = run_chain_map(best_mapping)
+            for chain_map, (result_this_mapping, total_dockq) in zip(
+                chain_maps_, result_this_mappings
+            ):
+
+                if total_dockq > best_dockq:
+                    best_dockq = total_dockq
+                    best_result = result_this_mapping
+                    best_mapping = chain_map
+
+            if low_memory:  # retrieve the full output by rerunning the best chain mapping
+                best_result, total_dockq = run_on_all_native_interfaces(
+                    model_structure,
+                    native_structure,
+                    chain_map=best_mapping,
+                    no_align=args.no_align,
+                    capri_peptide=args.capri_peptide,
+                    low_memory=False,
+                )
+
+        else:  # skip multi-threading for single jobs (skip the bar basically)
+            best_mapping = next(chain_maps)
+            best_result, best_dockq = run_chain_map(best_mapping)
 
     if not best_result:
         logging.error(

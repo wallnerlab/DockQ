@@ -47,3 +47,51 @@ def get_fnat_stats(model_res_distances, native_res_distances, threshold=5.0):
         n_native_contacts,
         n_model_contacts,
     )
+
+
+def solve_exhaustive_flat(
+    start_depth,
+    n_free,
+    n_fixed,
+    k_len,
+    m_len,
+    start_running,
+    init_assign,
+    init_used,
+    pool_off,
+    pool_data,
+    edge_off,
+    edge_other,
+    edge_base,
+    scores,
+):
+    """Pure-Python fallback mirroring operations.pyx:solve_exhaustive_flat."""
+    assign = list(init_assign)
+    used = list(init_used)
+    best_total = -1.0
+    best_free = np.zeros(n_free, dtype=np.int32)
+    visited = 0
+
+    def dfs(depth, running):
+        nonlocal best_total, visited
+        if depth == n_free:
+            visited += 1
+            if running > best_total:
+                best_total = running
+                for i in range(n_free):
+                    best_free[i] = assign[n_fixed + i]
+            return
+        u = n_fixed + depth
+        for p in range(pool_off[depth], pool_off[depth + 1]):
+            m = pool_data[p]
+            if not used[m]:
+                delta = 0.0
+                for k in range(edge_off[depth], edge_off[depth + 1]):
+                    delta += scores[edge_base[k] + assign[edge_other[k]] * m_len + m]
+                assign[u] = m
+                used[m] = 1
+                dfs(depth + 1, running + delta)
+                used[m] = 0
+
+    dfs(start_depth, start_running)
+    return best_total, best_free, visited
