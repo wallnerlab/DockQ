@@ -104,6 +104,10 @@ def parse_args():
             or the equivalent '--mapping *:BC'.""",
     )
 
+    parser.add_argument(
+        "--search", choices=("exhaustive", "bnb"), default="exhaustive",
+        help="Chain-mapping search. The optional bnb backend requires dockq-chainmap.",
+    )
     return parser.parse_args()
 
 
@@ -860,29 +864,7 @@ def get_chain_map_from_dockq(result):
     return chain_map
 
 
-# @profile
-def main():
-    args = parse_args()
-
-    initial_mapping, model_chains, native_chains = format_mapping(
-        args.mapping, args.small_molecule
-    )
-    model_structure = load_PDB(
-        args.model, chains=model_chains, small_molecule=args.small_molecule
-    )
-    native_structure = load_PDB(
-        args.native, chains=native_chains, small_molecule=args.small_molecule
-    )
-    # check user-given chains are in the structures
-    model_chains = [c.id for c in model_structure] if not model_chains else model_chains
-    native_chains = (
-        [c.id for c in native_structure] if not native_chains else native_chains
-    )
-
-    if len(model_chains) < 2 or len(native_chains) < 2:
-        print("Need at least two chains in the two inputs\n")
-        sys.exit()
-
+def exhaustive_mapping(args, model_structure, native_structure, model_chains, native_chains, initial_mapping):
     # permute chains and run on a for loop
     best_dockq = -1
     best_result = None
@@ -959,6 +941,52 @@ def main():
     else:  # skip multi-threading for single jobs (skip the bar basically)
         best_mapping = next(chain_maps)
         best_result, best_dockq = run_chain_map(best_mapping)
+
+    return best_mapping, best_result, best_dockq
+
+
+def main():
+    args = parse_args()
+
+    initial_mapping, model_chains, native_chains = format_mapping(
+        args.mapping, args.small_molecule
+    )
+    model_structure = load_PDB(
+        args.model, chains=model_chains, small_molecule=args.small_molecule
+    )
+    native_structure = load_PDB(
+        args.native, chains=native_chains, small_molecule=args.small_molecule
+    )
+    # check user-given chains are in the structures
+    model_chains = [c.id for c in model_structure] if not model_chains else model_chains
+    native_chains = (
+        [c.id for c in native_structure] if not native_chains else native_chains
+    )
+
+    if len(model_chains) < 2 or len(native_chains) < 2:
+        print("Need at least two chains in the two inputs\n")
+        sys.exit()
+
+    if args.search == "bnb":
+        try:
+            from dockq_chainmap import score
+        except ImportError as error:
+            raise SystemExit("--search bnb requires the optional dockq-chainmap package") from error
+        report = score(
+            args.model, args.native, mapping=args.mapping, search="bnb",
+            n_cpu=args.n_cpu, capri_peptide=args.capri_peptide,
+            small_molecule=args.small_molecule, no_align=args.no_align,
+            allowed_mismatches=args.allowed_mismatches,
+        )
+        best_mapping = report["best_mapping"]
+        best_result, best_dockq = run_on_all_native_interfaces(
+            model_structure, native_structure, best_mapping,
+            no_align=args.no_align, capri_peptide=args.capri_peptide,
+        )
+    else:
+        best_mapping, best_result, best_dockq = exhaustive_mapping(
+            args, model_structure, native_structure, model_chains, native_chains, initial_mapping
+        )
 
     if not best_result:
         logging.error(

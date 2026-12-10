@@ -19,6 +19,21 @@ cd DockQ
 pip install .
 ```
 
+## Optional branch-and-bound chain mapping
+
+For multimers with many sequence-compatible chain permutations, install the
+optional Rust backend (Python 3.9+ and Cargo for a source build):
+
+```bash
+python -m pip install 'dockq-chainmap @ git+https://github.com/oilybean/exact-dockq.git@115407975ff5bf7c47fcf3951caf45d55566e9e3#subdirectory=crates/dockq-py'
+DockQ examples/1EXB_r_l_b.model.pdb examples/1EXB_r_l_b.pdb --search bnb --short
+```
+
+The backend maximizes its sum of interface DockQ scores without a search budget.
+DockQ then scores the selected chain map itself and writes its usual output.
+Floating-point differences during mapping can change the winner for near ties.
+The default search remains exhaustive.
+
 ## Quick start
 
 After installing DockQ with `pip`, the `DockQ` binary will be in your path. Just run DockQ with:
